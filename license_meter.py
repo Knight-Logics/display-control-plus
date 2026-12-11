@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 import getpass
 import hashlib
 import hmac
@@ -24,8 +24,8 @@ RUNTIME_DIR = os.path.join(APPDATA_ROOT, "KnightLogics", RUNTIME_PROFILE)
 os.makedirs(RUNTIME_DIR, exist_ok=True)
 
 LICENSE_PATH = os.path.join(RUNTIME_DIR, "license.json")
-RECOVERY_SIGNING_SECRET_BAKED = "DisplayControlPlus-Recovery-LocalFallback-CHANGE-ME"
 ACTIVE_SUBSCRIPTION_STATUSES = {"active", "trialing", "past_due"}
+DEFAULT_KNIGHT_LICENSE_SERVER = "https://knightlogics.com/api/knight-account"
 
 _STATE_LOCK = threading.RLock()
 
@@ -57,7 +57,11 @@ def _b64u_decode(text):
 
 
 def _recovery_signing_secret():
-    secret = os.environ.get("RECOVERY_SIGNING_SECRET", "").strip() or RECOVERY_SIGNING_SECRET_BAKED
+    secret = os.environ.get("RECOVERY_SIGNING_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError(
+            "RECOVERY_SIGNING_SECRET is not set. Display Control+ refuses the insecure baked fallback."
+        )
     return str(secret).encode("utf-8")
 
 
@@ -96,7 +100,12 @@ def _parse_recovery_token(recovery_code):
     if prefix.upper() != "DCP2":
         return None
 
-    expected_sig = hmac.new(_recovery_signing_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    try:
+        signing_secret = _recovery_signing_secret()
+    except RuntimeError:
+        return None
+
+    expected_sig = hmac.new(signing_secret, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(str(sig).lower(), expected_sig.lower()):
         return None
 
@@ -140,6 +149,7 @@ def _new_state():
         "lifetime": False,
         "customer_email": "",
         "recovery_code": "",
+        "session_token": "",
         "customer_id": "",
         "subscription_id": "",
         "subscription_status": "inactive",
@@ -165,6 +175,7 @@ def _migrate_state(state):
         migrated.setdefault("legacy_used_seconds", max(0, int(migrated.get("legacy_used_seconds", 0) or 0)))
         migrated.setdefault("customer_email", "")
         migrated.setdefault("recovery_code", "")
+        migrated.setdefault("session_token", "")
         migrated.setdefault("customer_id", "")
         migrated.setdefault("subscription_id", "")
         migrated.setdefault("subscription_status", "inactive")
@@ -347,6 +358,7 @@ def get_status():
     return {
         "customer_email": str(state.get("customer_email", "")).strip(),
         "recovery_code": str(state.get("recovery_code", "")).strip(),
+        "session_token": str(state.get("session_token", "")).strip(),
         "remaining_seconds": limited_remaining,
         "remaining_hours": round(limited_remaining / 3600.0, 2),
         "remaining_display": format_seconds_display(limited_remaining),
@@ -439,25 +451,39 @@ def activate_subscription(
     return get_status()
 
 
-def sync_remote_account(account_payload, recovery_code=""):
+def sync_remote_account(account_payload, recovery_code="", session_token=""):
     if not isinstance(account_payload, dict):
         return get_status()
 
+    nested_account = account_payload.get("account") if isinstance(account_payload.get("account"), dict) else {}
+    merged = dict(account_payload)
+    if nested_account:
+        merged.update(nested_account)
+
     with _STATE_LOCK:
         state = load_or_init_state()
-        email = str(account_payload.get("email", state.get("customer_email", ""))).strip().lower()
+        email = str(merged.get("email", state.get("customer_email", ""))).strip().lower()
         if email:
             state["customer_email"] = email
-        resolved_code = _normalize_recovery_code(account_payload.get("recovery_code", "") or recovery_code or state.get("recovery_code", ""))
+        resolved_code = _normalize_recovery_code(merged.get("recovery_code", "") or recovery_code or state.get("recovery_code", ""))
         if resolved_code:
             state["recovery_code"] = resolved_code
-        state["customer_id"] = str(account_payload.get("customer_id", state.get("customer_id", ""))).strip()
-        state["subscription_id"] = str(account_payload.get("subscription_id", state.get("subscription_id", ""))).strip()
-        state["subscription_status"] = str(account_payload.get("subscription_status", state.get("subscription_status", "inactive"))).strip() or "inactive"
-        state["subscription_current_period_end"] = str(account_payload.get("subscription_current_period_end", state.get("subscription_current_period_end", ""))).strip()
-        state["subscription_cancel_at_period_end"] = bool(account_payload.get("subscription_cancel_at_period_end", state.get("subscription_cancel_at_period_end", False)))
-        if bool(account_payload.get("lifetime", False)):
-            state["lifetime"] = True
+        resolved_token = str(
+            session_token
+            or account_payload.get("token", "")
+            or account_payload.get("session_token", "")
+            or merged.get("token", "")
+            or merged.get("session_token", "")
+        ).strip()
+        if resolved_token:
+            state["session_token"] = resolved_token
+        state["customer_id"] = str(merged.get("customer_id", state.get("customer_id", ""))).strip()
+        state["subscription_id"] = str(merged.get("subscription_id", state.get("subscription_id", ""))).strip()
+        state["subscription_status"] = str(merged.get("subscription_status", state.get("subscription_status", "inactive"))).strip() or "inactive"
+        state["subscription_current_period_end"] = str(merged.get("subscription_current_period_end", state.get("subscription_current_period_end", ""))).strip()
+        state["subscription_cancel_at_period_end"] = bool(merged.get("subscription_cancel_at_period_end", state.get("subscription_cancel_at_period_end", False)))
+        if "lifetime" in merged:
+            state["lifetime"] = bool(merged.get("lifetime"))
         state["last_synced_at"] = int(time.time())
         _write_state(state)
     return get_status()
@@ -493,7 +519,10 @@ def restore_from_recovery_code(recovery_code, email=""):
 
         token_payload = None
         if match is None:
-            token_payload = _parse_recovery_token(recovery_code)
+            try:
+                token_payload = _parse_recovery_token(recovery_code)
+            except RuntimeError:
+                token_payload = None
             if token_payload is None:
                 return {"ok": False, "error": "Recovery code not found or invalid."}
 

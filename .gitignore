@@ -13,3 +13,5 @@ overlay_bg.lock
 *.log
 DisplayControlSetup_*.exe
 release_notes_*.md
+*.bak-*
+checkout_window.spec

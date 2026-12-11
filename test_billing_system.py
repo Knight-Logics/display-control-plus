@@ -81,6 +81,7 @@ class BillingServerTests(unittest.TestCase):
         self._old_env = dict(os.environ)
         self.tempdir = tempfile.TemporaryDirectory()
         os.environ["DCP_LICENSE_LEDGER_FILE"] = os.path.join(self.tempdir.name, "license_ledger.json")
+        os.environ["RECOVERY_SIGNING_SECRET"] = "unit-test-recovery-secret-not-for-production"
         os.environ["DCP_LICENSE_SERVER_LOG"] = os.path.join(self.tempdir.name, "license_server.log")
         os.environ["STRIPE_SECRET_KEY"] = "sk_test_local"
         os.environ["STRIPE_WEBHOOK_SECRET"] = "whsec_local"
@@ -120,6 +121,7 @@ class PaymentClientIntegrationTests(unittest.TestCase):
         self._old_env = dict(os.environ)
         self.tempdir = tempfile.TemporaryDirectory()
         os.environ["DCP_LICENSE_LEDGER_FILE"] = os.path.join(self.tempdir.name, "license_ledger.json")
+        os.environ["RECOVERY_SIGNING_SECRET"] = "unit-test-recovery-secret-not-for-production"
         os.environ["DCP_LICENSE_SERVER_LOG"] = os.path.join(self.tempdir.name, "license_server.log")
         os.environ["STRIPE_SECRET_KEY"] = "sk_test_local"
         os.environ["STRIPE_WEBHOOK_SECRET"] = "whsec_local"
@@ -314,6 +316,230 @@ class LicenseMeterTests(unittest.TestCase):
         after_consume = self.license_meter.consume_active_seconds(600)
         self.assertTrue(after_consume["subscription_active"])
         self.assertEqual(after_consume["billing_kind"], "subscription")
+
+    def test_missing_recovery_signing_secret_graceful_fallback(self):
+        os.environ.pop("RECOVERY_SIGNING_SECRET", None)
+        fake_dcp2 = "DCP2.eyJhcHAiOiJkY3AiLCJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20ifQ." + ("a" * 64)
+        self.assertIsNone(self.license_meter._parse_recovery_token(fake_dcp2))
+        result = self.license_meter.restore_from_recovery_code(fake_dcp2, "user@example.com")
+        self.assertFalse(result["ok"])
+        self.assertIn("not found or invalid", result["error"].lower())
+
+    def test_session_token_persisted_and_signed(self):
+        synced = self.license_meter.sync_remote_account(
+            {
+                "ok": True,
+                "token": "kla_test_token_123",
+                "account": {
+                    "email": "otp@example.com",
+                    "recovery_code": "DCPA-ABCDEF1234567890",
+                    "lifetime": True,
+                    "plan_key": "lifetime",
+                },
+            }
+        )
+        self.assertEqual(synced["session_token"], "kla_test_token_123")
+        self.assertEqual(synced["customer_email"], "otp@example.com")
+        self.assertTrue(synced["lifetime"])
+
+        reloaded = self.license_meter.get_status()
+        self.assertEqual(reloaded["session_token"], "kla_test_token_123")
+        with open(self.license_meter.LICENSE_PATH, "r", encoding="utf-8") as fh:
+            raw_state = json.load(fh)
+        self.assertTrue(self.license_meter._verify_state(raw_state))
+        self.assertEqual(raw_state["session_token"], "kla_test_token_123")
+
+    def test_sync_remote_account_revokes_lifetime_when_server_returns_false(self):
+        granted = self.license_meter.sync_remote_account(
+            {
+                "ok": True,
+                "account": {
+                    "email": "refund@example.com",
+                    "recovery_code": "KL-1111-2222-3333-4444",
+                    "lifetime": True,
+                    "plan_key": "lifetime",
+                },
+            }
+        )
+        self.assertTrue(granted["lifetime"])
+        self.assertEqual(granted["billing_kind"], "lifetime")
+
+        revoked = self.license_meter.sync_remote_account(
+            {
+                "ok": True,
+                "account": {
+                    "email": "refund@example.com",
+                    "recovery_code": "KL-1111-2222-3333-4444",
+                    "lifetime": False,
+                    "subscription_active": False,
+                    "subscription_status": "inactive",
+                    "plan_key": "",
+                },
+            }
+        )
+        self.assertFalse(revoked["lifetime"])
+        self.assertNotEqual(revoked["billing_kind"], "lifetime")
+
+
+class KnightAccountActionDispatchTests(unittest.TestCase):
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        self._old_env = dict(os.environ)
+        self.recorded_requests = []
+        test_case = self
+
+        class MockKnightAccountHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                test_case.recorded_requests.append((self.path, body))
+                action = body.get("action")
+                if self.path != "/api/knight-account":
+                    resp = {"ok": False, "error": f"unexpected path {self.path}"}
+                    code = 404
+                elif action == "create_checkout":
+                    resp = {
+                        "ok": True,
+                        "session_id": "cs_ka_1",
+                        "checkout_url": "https://checkout.stripe.test/cs_ka_1",
+                        "url": "https://checkout.stripe.test/cs_ka_1",
+                    }
+                    code = 200
+                elif action == "confirm_session":
+                    resp = {
+                        "ok": True,
+                        "email_sent": True,
+                        "email_error": "",
+                        "account": {
+                            "email": "buyer@example.com",
+                            "recovery_code": "DCPA-1122334455667788",
+                            "customer_id": "cus_ka_1",
+                            "subscription_id": "sub_ka_1",
+                            "subscription_status": "active",
+                            "subscription_current_period_end": "2030-01-01T00:00:00Z",
+                            "subscription_cancel_at_period_end": False,
+                            "subscription_active": True,
+                            "lifetime": False,
+                            "plan_key": "annual",
+                        },
+                    }
+                    code = 200
+                elif action == "request_code":
+                    resp = {"ok": True, "email_sent": True, "expires_in_seconds": 600}
+                    code = 200
+                elif action == "verify_code":
+                    if body.get("code") == "654321":
+                        resp = {
+                            "ok": True,
+                            "token": "kla_session_abc",
+                            "account": {
+                                "email": body.get("email"),
+                                "recovery_code": "DCPA-1122334455667788",
+                                "customer_id": "cus_ka_1",
+                                "subscription_id": "sub_ka_1",
+                                "subscription_status": "active",
+                                "subscription_current_period_end": "2030-01-01T00:00:00Z",
+                                "subscription_cancel_at_period_end": False,
+                                "subscription_active": True,
+                                "lifetime": False,
+                                "plan_key": "annual",
+                            },
+                        }
+                        code = 200
+                    else:
+                        resp = {"ok": False, "error": "Invalid code"}
+                        code = 400
+                elif action == "restore":
+                    resp = {
+                        "ok": True,
+                        "account": {
+                            "email": body.get("email"),
+                            "recovery_code": "DCPA-1122334455667788",
+                            "subscription_active": True,
+                            "subscription_status": "active",
+                            "lifetime": False,
+                            "plan_key": "annual",
+                        },
+                    }
+                    code = 200
+                elif action == "portal":
+                    resp = {"ok": True, "url": "https://billing.stripe.test/portal_1"}
+                    code = 200
+                else:
+                    resp = {"ok": False, "error": f"unknown action {action}"}
+                    code = 400
+
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        self.server = HTTPServer(("127.0.0.1", 0), MockKnightAccountHandler)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        os.environ["DISPLAY_CONTROL_LICENSE_SERVER"] = f"http://127.0.0.1:{self.port}/api/knight-account"
+        sys.modules.pop("payment_service", None)
+        import payment_service
+
+        self.payment_service = importlib.reload(payment_service)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        os.environ.clear()
+        os.environ.update(self._old_env)
+        sys.modules.pop("payment_service", None)
+
+    def test_knight_account_action_dispatch_and_otp_round_trip(self):
+        created = self.payment_service.create_checkout_session("annual", "buyer@example.com")
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["url"], "https://checkout.stripe.test/cs_ka_1")
+        self.assertEqual(created["checkout_url"], "https://checkout.stripe.test/cs_ka_1")
+
+        confirmed = self.payment_service.confirm_session("cs_ka_1")
+        self.assertTrue(confirmed["ok"])
+        self.assertTrue(confirmed["subscription_active"])
+        self.assertEqual(confirmed["account"]["recovery_code"], "DCPA-1122334455667788")
+
+        req_otp = self.payment_service.request_verification_code("buyer@example.com")
+        self.assertTrue(req_otp["ok"])
+        self.assertTrue(req_otp["email_sent"])
+        self.assertEqual(req_otp["expires_in_seconds"], 600)
+
+        verified = self.payment_service.verify_code("buyer@example.com", "654321")
+        self.assertTrue(verified["ok"])
+        self.assertEqual(verified["token"], "kla_session_abc")
+        self.assertTrue(verified["subscription_active"])
+
+        restored_by_token = self.payment_service.restore_account_remote(
+            "buyer@example.com", token=verified["token"]
+        )
+        self.assertTrue(restored_by_token["ok"])
+        self.assertTrue(restored_by_token["subscription_active"])
+
+        portal_by_token = self.payment_service.create_portal_session(
+            "buyer@example.com", token=verified["token"]
+        )
+        self.assertTrue(portal_by_token["ok"])
+        self.assertEqual(portal_by_token["url"], "https://billing.stripe.test/portal_1")
+
+        actions = [body["action"] for _, body in self.recorded_requests]
+        self.assertEqual(
+            actions,
+            ["create_checkout", "confirm_session", "request_code", "verify_code", "restore", "portal"],
+        )
+        for path, body in self.recorded_requests:
+            self.assertEqual(path, "/api/knight-account")
+            self.assertEqual(body["product_id"], "displaycontrol")
 
 
 if __name__ == "__main__":

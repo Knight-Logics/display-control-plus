@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['C:\\Users\\nknig\\Downloads\\Display-Control-Plus-inspect\\installer\\..\\main.py'],
+    ['C:\\KnightApps\\Applications Built\\Display Control+\\installer\\..\\main.py'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -35,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:\\Users\\nknig\\Downloads\\Display-Control-Plus-inspect\\Display Control+ Logo.ico'],
+    icon=['C:\\KnightApps\\Applications Built\\Display Control+\\Display Control+ Logo.ico'],
 )

@@ -1,15 +1,34 @@
 Display Control+ License Server Deployment
 =========================================
 
-Purpose
--------
-The desktop app now expects a hosted licensing server for professional billing flows.
+Preferred production path
+-------------------------
+Point the desktop app at the unified Knight Account API:
+
+```
+DISPLAY_CONTROL_LICENSE_SERVER=https://knightlogics.com/api/knight-account
+RECOVERY_SIGNING_SECRET=<long random secret — required, no baked fallback>
+```
+
+When the base URL ends with `/api/knight-account`, the desktop client sends JSON
+`action` payloads to that endpoint (it does **not** append `/api/licenses/...`).
+Origin-style bases (local `license_server.py`, or `https://knightlogics.com`)
+still use REST `/api/licenses/*`. Knight Account also exposes those REST shims.
+
+Deploy from `C:\KnightApps\Applications Built\Knight Account API\worker` (see that README).
+
+Legacy local Display Control license server
+-------------------------------------------
+The desktop app historically expected a hosted licensing server for professional billing flows.
 That server owns:
 - checkout session creation;
 - checkout confirmation;
 - subscription lifecycle updates from Stripe webhooks;
 - recovery-code account restore;
 - billing portal sessions.
+
+RECOVERY_SIGNING_SECRET is mandatory. Builds refuse the old CHANGE-ME baked fallback.
+
 
 Environment
 -----------

@@ -1,4 +1,4 @@
-﻿import subprocess
+import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import json
@@ -16,7 +16,7 @@ from PIL import Image, ImageTk
 from billing_catalog import get_plan, plan_button_label
 from monitor_activity import MonitorActivityDetector
 from license_meter import get_status as get_license_status, consume_active_seconds, add_hours, activate_lifetime, activate_subscription, sync_remote_account, restore_from_recovery_code
-from payment_service import is_payment_available, create_checkout_session, confirm_session, create_portal_session, restore_account_remote
+from payment_service import is_payment_available, create_checkout_session, confirm_session, create_portal_session, restore_account_remote, request_verification_code, verify_code
 
 # Debug logging setup
 debug_window = None
@@ -1260,6 +1260,7 @@ def launch_gui():
             buy_lifetime_button.config(state=tk.NORMAL, cursor="hand2")
 
         recovery_code = status.get("recovery_code", "")
+        session_token = status.get("session_token", "")
         customer_email = status.get("customer_email", "")
         if customer_email:
             recovery_email_label.config(text=f"Account Email: {customer_email}")
@@ -1284,7 +1285,7 @@ def launch_gui():
             copy_recovery_code.full_code = ""
             copy_recovery_button.config(state=tk.DISABLED, cursor="arrow")
 
-        if is_payment_available() and customer_email and recovery_code:
+        if is_payment_available() and customer_email and (recovery_code or session_token):
             manage_billing_button.config(state=tk.NORMAL, cursor="hand2")
         else:
             manage_billing_button.config(state=tk.DISABLED, cursor="arrow")
@@ -1375,24 +1376,25 @@ def launch_gui():
         current_status = get_license_status()
         email = str(current_status.get("customer_email", "")).strip()
         recovery_code = str(current_status.get("recovery_code", "")).strip()
+        session_token = str(current_status.get("session_token", "")).strip()
         if not is_payment_available():
             if show_feedback:
                 messagebox.showwarning("Display Control+", "Hosted billing is not configured for this build.")
             return False
-        if not email or not recovery_code:
+        if not email or (not recovery_code and not session_token):
             if show_feedback:
-                messagebox.showwarning("Display Control+", "A billing email and recovery code are required before account sync is available.")
+                messagebox.showwarning("Display Control+", "A billing email and recovery code or verified session are required before account sync is available.")
             return False
 
         log_debug(f"Syncing account state for {email}")
-        result = restore_account_remote(email, recovery_code)
+        result = restore_account_remote(email, recovery_code=recovery_code, token=session_token)
         if not result.get("ok", False):
             log_debug(f"Account sync failed: {result.get('error', 'unknown error')}")
             if show_feedback:
                 messagebox.showerror("Display Control+", result.get("error", "Could not sync account state."))
             return False
 
-        sync_remote_account(result, recovery_code)
+        sync_remote_account(result, recovery_code, session_token=result.get("token", session_token))
         refresh_license_label()
         if show_feedback:
             messagebox.showinfo("Display Control+", "Account state refreshed from the billing server.")
@@ -1402,16 +1404,17 @@ def launch_gui():
         current_status = get_license_status()
         email = str(current_status.get("customer_email", "")).strip()
         recovery_code = str(current_status.get("recovery_code", "")).strip()
-        if not (is_payment_available() and email and recovery_code):
+        session_token = str(current_status.get("session_token", "")).strip()
+        if not (is_payment_available() and email and (recovery_code or session_token)):
             return
 
         def _worker():
-            result = restore_account_remote(email, recovery_code)
+            result = restore_account_remote(email, recovery_code=recovery_code, token=session_token)
             if not result.get("ok", False):
                 log_debug(f"Initial account sync skipped: {result.get('error', 'unknown error')}")
                 return
             def _apply_sync():
-                sync_remote_account(result, recovery_code)
+                sync_remote_account(result, recovery_code, session_token=result.get("token", session_token))
                 refresh_license_label()
             win.after(0, _apply_sync)
 
@@ -1445,11 +1448,17 @@ def launch_gui():
 
         def _finalize_successful_payment(session_conf):
             account_payload = session_conf.get("account", {}) if isinstance(session_conf, dict) else {}
+            if not account_payload and isinstance(session_conf, dict):
+                account_payload = session_conf
             if not account_payload:
                 messagebox.showerror("License Update Error", "Payment completed, but no account entitlement payload was returned.")
                 return
 
-            status = sync_remote_account(account_payload, account_payload.get("recovery_code", ""))
+            status = sync_remote_account(
+                account_payload,
+                account_payload.get("recovery_code", "") or session_conf.get("recovery_code", ""),
+                session_token=session_conf.get("token", "") if isinstance(session_conf, dict) else "",
+            )
             _resume_protection_after_purchase()
             refresh_license_label()
 
@@ -1609,6 +1618,10 @@ def launch_gui():
         if not compact:
             return ""
 
+        match = re.search(r"KL-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}", compact, flags=re.IGNORECASE)
+        if match:
+            return match.group(0).upper()
+
         match = re.search(r"DCPA-[A-F0-9]{16}", compact, flags=re.IGNORECASE)
         if match:
             return match.group(0).upper()
@@ -1630,7 +1643,7 @@ def launch_gui():
 
         tk.Label(
             dlg,
-            text="Paste your recovery code or full email text:",
+            text="Paste the recovery code from your purchase email.\nIt starts with KL-, DCPA-, or DCP2. The email address goes on the next step.",
             bg="#0f1115",
             fg="#d4dde9",
             font=("Segoe UI", 10),
@@ -1654,19 +1667,32 @@ def launch_gui():
         txt.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 10))
         txt.focus_set()
 
-        result = {"code": None}
+        result = {"code": None, "use_otp": False}
 
         def _submit():
             raw = txt.get("1.0", "end-1c")
             code = _extract_recovery_code(raw)
             if not code:
-                messagebox.showwarning(
-                    "Display Control+",
-                    "Could not find a valid recovery code.\n\n"
-                    "Tip: paste the recovery code directly or the full email text that contains it."
-                )
+                pasted = str(raw or "").strip()
+                if "@" in pasted and " " not in pasted and pasted.count("@") == 1:
+                    messagebox.showwarning(
+                        "Display Control+",
+                        "That's an email address, not a recovery code.\n\n"
+                        "Paste the code from the purchase email. It starts with KL-, DCPA-, or DCP2.\n"
+                        "You'll enter the email on the next step."
+                    )
+                else:
+                    messagebox.showwarning(
+                        "Display Control+",
+                        "Could not find a valid recovery code.\n\n"
+                        "Paste the code itself. It starts with KL-, DCPA-, or DCP2."
+                    )
                 return
             result["code"] = code
+            dlg.destroy()
+
+        def _use_email_code():
+            result["use_otp"] = True
             dlg.destroy()
 
         def _cancel():
@@ -1674,6 +1700,21 @@ def launch_gui():
 
         btns = tk.Frame(dlg, bg="#0f1115")
         btns.pack(fill=tk.X, padx=14, pady=(0, 12))
+
+        if is_payment_available():
+            tk.Button(
+                btns,
+                text="Lost code? Email 6-digit code",
+                command=_use_email_code,
+                bg="#1f2f3f",
+                fg="#8fd3ff",
+                activebackground="#27384b",
+                activeforeground="#e6f5ff",
+                relief=tk.FLAT,
+                cursor="hand2",
+                padx=10,
+                pady=5
+            ).pack(side=tk.LEFT)
 
         tk.Button(
             btns,
@@ -1703,11 +1744,70 @@ def launch_gui():
         ).pack(side=tk.RIGHT, padx=(0, 8))
 
         win.wait_window(dlg)
+        if result["use_otp"]:
+            return "__EMAIL_OTP__"
         return result["code"]
+
+    def _restore_account_via_email_otp():
+        if not is_payment_available():
+            messagebox.showwarning("Display Control+", "Hosted billing is not configured for this build.")
+            return False
+
+        remembered_email = str(get_license_status().get("customer_email", "")).strip()
+        email = simpledialog.askstring(
+            "Display Control+",
+            "Enter your purchase email to receive a 6-digit verification code:",
+            parent=win,
+            initialvalue=remembered_email,
+        )
+        email = (email or "").strip()
+        if not email or "@" not in email:
+            if email:
+                messagebox.showwarning("Display Control+", "Enter a valid email address to continue.")
+            return False
+
+        req_res = request_verification_code(email)
+        if not req_res.get("ok", False):
+            messagebox.showerror("Display Control+", req_res.get("error", "Could not send verification code."))
+            return False
+
+        expires_sec = int(req_res.get("expires_in_seconds", 600) or 600)
+        expires_min = max(1, expires_sec // 60)
+        prompt_msg = f"Enter the 6-digit verification code sent to {email}\n(expires in {expires_min} minutes):"
+        if not req_res.get("email_sent", True):
+            prompt_msg = f"Verification code created for {email}, though email delivery was not confirmed.\nEnter your 6-digit code:"
+
+        otp_code = simpledialog.askstring(
+            "Display Control+",
+            prompt_msg,
+            parent=win,
+        )
+        otp_code = re.sub(r"\s+", "", str(otp_code or ""))
+        if not otp_code:
+            return False
+
+        verify_res = verify_code(email, otp_code)
+        if not verify_res.get("ok", False):
+            messagebox.showerror("Display Control+", verify_res.get("error", "Invalid or expired verification code."))
+            return False
+
+        account_payload = verify_res.get("account") if isinstance(verify_res.get("account"), dict) else verify_res
+        sync_remote_account(
+            account_payload,
+            recovery_code=account_payload.get("recovery_code", "") or verify_res.get("recovery_code", ""),
+            session_token=verify_res.get("token", ""),
+        )
+        _resume_protection_after_purchase()
+        refresh_license_label()
+        messagebox.showinfo("Display Control+", "Account verified and restored successfully.")
+        return True
 
     def restore_account_from_code():
         recovery_code = _prompt_recovery_code_dialog()
         if not recovery_code:
+            return
+        if recovery_code == "__EMAIL_OTP__":
+            _restore_account_via_email_otp()
             return
 
         remembered_email = str(get_license_status().get("customer_email", "")).strip()
@@ -1724,7 +1824,7 @@ def launch_gui():
 
         result = restore_account_remote(email, recovery_code)
         if result.get("ok", False):
-            sync_remote_account(result, recovery_code)
+            sync_remote_account(result, recovery_code, session_token=result.get("token", ""))
         else:
             result = restore_from_recovery_code(recovery_code, email)
         if not result.get("ok", False):
@@ -1746,15 +1846,25 @@ def launch_gui():
         current_status = get_license_status()
         email = str(current_status.get("customer_email", "")).strip()
         recovery_code = str(current_status.get("recovery_code", "")).strip()
+        session_token = str(current_status.get("session_token", "")).strip()
         if not email:
             email = simpledialog.askstring("Display Control+", "Enter your billing email:", parent=win) or ""
             email = email.strip()
-        if not recovery_code:
-            recovery_code = _prompt_recovery_code_dialog() or ""
-        if not email or not recovery_code:
+        if not recovery_code and not session_token:
+            code_or_otp = _prompt_recovery_code_dialog() or ""
+            if code_or_otp == "__EMAIL_OTP__":
+                if not _restore_account_via_email_otp():
+                    return
+                current_status = get_license_status()
+                email = str(current_status.get("customer_email", email)).strip()
+                recovery_code = str(current_status.get("recovery_code", "")).strip()
+                session_token = str(current_status.get("session_token", "")).strip()
+            else:
+                recovery_code = code_or_otp
+        if not email or (not recovery_code and not session_token):
             return
 
-        result = create_portal_session(email, recovery_code)
+        result = create_portal_session(email, recovery_code=recovery_code, token=session_token)
         if not result.get("ok", False):
             messagebox.showerror("Display Control+", result.get("error", "Could not open billing portal."))
             return
